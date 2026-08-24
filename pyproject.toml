@@ -1,0 +1,9 @@
+[project]
+name = "abiextract"
+version = "0.1.0"
+description = "Extract function selectors and event topics from ABI JSON"
+requires-python = ">=3.10"
+authors = [{ name = "Nathan Lefebvre" }]
+
+[project.scripts]
+abiextract = "src.abiextract:main"

@@ -1,6 +1,12 @@
-"""Keccak-256 helpers for ABI selector and topic derivation."""
+"""Extract function selectors and event topics from contract ABI JSON."""
 
 from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+from pathlib import Path
 
 _MASK = (1 << 64) - 1
 _ROTC = [1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44]
@@ -73,3 +79,108 @@ def selector(sig):
 
 def topic(sig):
     return '0x' + keccak256(sig.encode('utf-8')).hex()
+
+
+def load_abi(path):
+    try:
+        raw = path.read_text(encoding='utf-8')
+    except OSError as exc:
+        raise OSError(f'{path}: {exc.strerror}') from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f'{path}: invalid json ({exc.msg})') from exc
+    if isinstance(data, dict):
+        data = data.get('abi')
+    if not isinstance(data, list):
+        raise ValueError(f'{path}: expected an abi array')
+    for item in data:
+        if not isinstance(item, dict):
+            raise ValueError(f'{path}: abi entries must be objects')
+    return data
+
+
+def collect(abi):
+    entries = []
+    seen = set()
+    for item in abi:
+        kind = item.get('type')
+        if kind not in ('function', 'event'):
+            continue
+        sig = signature(item)
+        key = (kind, sig)
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append({
+            'kind': kind,
+            'name': item.get('name', ''),
+            'signature': sig,
+            'value': selector(sig) if kind == 'function' else topic(sig),
+        })
+    return entries
+
+
+def render(entries, mode):
+    wanted = {'selectors': 'function', 'events': 'event', 'all': None}[mode]
+    lines = []
+    for entry in entries:
+        if wanted is not None and entry['kind'] != wanted:
+            continue
+        lines.append(f"{entry['value']}  {entry['signature']}")
+    return lines
+
+
+def write_index(path, entries):
+    conn = sqlite3.connect(path)
+    try:
+        with conn:
+            conn.execute(
+                'create table if not exists entries ('
+                'kind text not null, name text not null, signature text not null, '
+                'value text not null, primary key (kind, signature))'
+            )
+            conn.executemany(
+                'insert or replace into entries values (?, ?, ?, ?)',
+                [(e['kind'], e['name'], e['signature'], e['value']) for e in entries],
+            )
+    finally:
+        conn.close()
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog='abiextract', description=__doc__)
+    parser.add_argument('abi', type=Path, help='path to the ABI json file')
+    parser.add_argument('--selectors', action='store_true', help='print 4-byte function selectors')
+    parser.add_argument('--events', action='store_true', help='print 32-byte event topics')
+    parser.add_argument('--json', action='store_true', dest='as_json', help='emit records as json')
+    parser.add_argument('--index', type=Path, help='mirror the records into a sqlite file')
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        abi = load_abi(args.abi)
+    except (OSError, ValueError) as exc:
+        print(f'abiextract: {exc}', file=sys.stderr)
+        return 2
+    entries = collect(abi)
+    if args.index:
+        write_index(args.index, entries)
+    if args.as_json:
+        print(json.dumps(entries, indent=2))
+        return 0
+    if args.selectors and args.events:
+        mode = 'all'
+    elif args.events:
+        mode = 'events'
+    else:
+        mode = 'selectors'
+    for line in render(entries, mode):
+        print(line)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
